@@ -1,10 +1,16 @@
 import os, select, socket, sys
-from protocol import pack, unpack, TYPE_DATA, HEADER, VERSION
+from protocol import pack, unpack, TYPE_DATA, HEADER, VERSION, TYPE_HELLO
 from tun import open_tun
 from crypto import seal, unseal, load_key, CLIENT_TO_SERVER, SERVER_TO_CLIENT
+from handshake import client_handshake, handle_hello
 
 def run(mode, tun_ip, remote=None, port=443):    
-    key = load_key()
+    #key = load_key()   .... old
+
+    psk = load_key()          # key.hex, now the pre-shared key
+    key = None                # the session key; None until a handshake completes
+    last_hello = last_reply = None
+
     send_dir = CLIENT_TO_SERVER if mode == "client" else SERVER_TO_CLIENT
     recv_dir = SERVER_TO_CLIENT if mode == "client" else CLIENT_TO_SERVER
 
@@ -19,6 +25,10 @@ def run(mode, tun_ip, remote=None, port=443):
     else:
         peer = (remote, port)           # we know where the server is
 
+    if mode == "client":
+        key = client_handshake(sock, peer, psk)
+        print("handshake done")
+
     print(f"{mode} up, tun0 = {tun_ip}")
     counter = 0
 
@@ -27,7 +37,7 @@ def run(mode, tun_ip, remote=None, port=443):
 
         if fd in readable:              # kernel -> us -> network
             packet = os.read(fd, 2048)
-            if packet[0] >> 4 != 4 or peer is None:
+            if packet[0] >> 4 != 4 or peer is None or key is None:
                 continue                # skip IPv6 noise, or no peer yet
             
             header = HEADER.pack(VERSION, TYPE_DATA, counter)
@@ -38,19 +48,40 @@ def run(mode, tun_ip, remote=None, port=443):
             counter += 1
             print(f"tun -> udp  {len(packet)} bytes")
 
-        if sock in readable:            # network -> us -> kernel
+        if sock in readable:
             data, addr = sock.recvfrom(65535)
             try:
-                _, counter_in, _ = unpack(data)        # checks length and version, gives the counter
-                header = data[:HEADER.size]                   # the header bytes, HEADER.size long
-                payload = unseal(key, recv_dir, counter_in, header, data[HEADER.size:])
+                msg_type, counter_in, _ = unpack(data)
             except ValueError as e:
                 print(f"dropped: {e}")
                 continue
-            if mode == "server":
-                peer = addr
-            os.write(fd, payload)
-            print(f"udp -> tun  {len(payload)} bytes")
+
+            if msg_type == TYPE_HELLO and mode == "server":
+                if data == last_hello:                      # client retransmitted
+                    sock.sendto(last_reply, addr)
+                    continue
+                try:
+                    reply, new_key, _ = handle_hello(data, psk)
+                except ValueError as e:
+                    print(f"dropped: {e}")
+                    continue
+                sock.sendto(reply, addr)
+                key, peer, counter = new_key, addr, 0
+                last_hello, last_reply = data, reply
+                print("new session")
+
+            elif msg_type == TYPE_DATA and key is not None:
+                header = data[:HEADER.size]
+                try:
+                    payload = unseal(key, recv_dir, counter_in, header, data[HEADER.size:])
+                except ValueError as e:
+                    print(f"dropped: {e}")
+                    continue
+                os.write(fd, payload)
+                print(f"udp -> tun  {len(payload)} bytes")
+
+            else:
+                print("dropped: unexpected message")
 
 if __name__ == "__main__":
     mode, tun_ip = sys.argv[1], sys.argv[2]

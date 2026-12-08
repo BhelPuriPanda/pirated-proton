@@ -2,6 +2,8 @@ import struct
 
 VERSION = 1
 TYPE_DATA = 1
+TYPE_HELLO = 2
+TYPE_REPLY = 3
 HEADER = struct.Struct("!BBQ")  # 1 + 1 + 8 bytes, network byte order
 
 def pack(msg_type, counter, payload):
