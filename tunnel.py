@@ -3,11 +3,14 @@ from protocol import pack, unpack, TYPE_DATA, HEADER, VERSION, TYPE_HELLO
 from tun import open_tun
 from crypto import seal, unseal, load_key, CLIENT_TO_SERVER, SERVER_TO_CLIENT
 from handshake import client_handshake, handle_hello
+from replay import ReplayWindow
+
 
 def run(mode, tun_ip, remote=None, port=443):    
     #key = load_key()   .... old
 
     psk = load_key()          # key.hex, now the pre-shared key
+    window = None
     key = None                # the session key; None until a handshake completes
     last_hello = last_reply = None
 
@@ -27,6 +30,7 @@ def run(mode, tun_ip, remote=None, port=443):
 
     if mode == "client":
         key = client_handshake(sock, peer, psk)
+        window = ReplayWindow()
         print("handshake done")
 
     print(f"{mode} up, tun0 = {tun_ip}")
@@ -44,7 +48,10 @@ def run(mode, tun_ip, remote=None, port=443):
             datagram = header + seal(key, send_dir, counter, header, packet)
             
             sock.sendto(datagram, peer)
+            if os.environ.get("DUP"):
+                sock.sendto(datagram, peer)
             #sock.sendto(pack(TYPE_DATA, counter, packet), peer)
+
             counter += 1
             print(f"tun -> udp  {len(packet)} bytes")
 
@@ -67,16 +74,21 @@ def run(mode, tun_ip, remote=None, port=443):
                     continue
                 sock.sendto(reply, addr)
                 key, peer, counter = new_key, addr, 0
+                window = ReplayWindow()
                 last_hello, last_reply = data, reply
                 print("new session")
 
             elif msg_type == TYPE_DATA and key is not None:
+                if not window.check(counter_in):
+                    print("dropped: replay")
+                    continue
                 header = data[:HEADER.size]
                 try:
                     payload = unseal(key, recv_dir, counter_in, header, data[HEADER.size:])
                 except ValueError as e:
                     print(f"dropped: {e}")
                     continue
+                window.update(counter_in)          # only after authentication succeeded
                 os.write(fd, payload)
                 print(f"udp -> tun  {len(payload)} bytes")
 
