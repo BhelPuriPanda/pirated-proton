@@ -1,10 +1,12 @@
-import os, select, socket, sys
-from protocol import pack, unpack, TYPE_DATA, HEADER, VERSION, TYPE_HELLO
+import os, select, socket, sys, time
+from protocol import pack, unpack, TYPE_DATA, HEADER, VERSION, TYPE_HELLO, TYPE_KEEPALIVE
 from tun import open_tun
 from crypto import seal, unseal, load_key, CLIENT_TO_SERVER, SERVER_TO_CLIENT
 from handshake import client_handshake, handle_hello
 from replay import ReplayWindow
 
+KEEPALIVE_INTERVAL = 10      # demo values; use 10 and 30 for real use
+SESSION_TIMEOUT = 30         # keep this well above 2 x the interval
 
 def run(mode, tun_ip, remote=None, port=443):    
     #key = load_key()   .... old
@@ -12,6 +14,7 @@ def run(mode, tun_ip, remote=None, port=443):
     psk = load_key()          # key.hex, now the pre-shared key
     window = None
     key = None                # the session key; None until a handshake completes
+    last_sent = last_recv = time.monotonic()
     last_hello = last_reply = None
 
     send_dir = CLIENT_TO_SERVER if mode == "client" else SERVER_TO_CLIENT
@@ -30,6 +33,8 @@ def run(mode, tun_ip, remote=None, port=443):
 
     if mode == "client":
         key = client_handshake(sock, peer, psk)
+        if key is None:
+            sys.exit("handshake failed")
         window = ReplayWindow()
         print("handshake done")
 
@@ -37,7 +42,30 @@ def run(mode, tun_ip, remote=None, port=443):
     counter = 0
 
     while True:
-        readable, _, _ = select.select([fd, sock], [], [])
+        readable, _, _ = select.select([fd, sock], [], [], 1.0)
+        now = time.monotonic()
+
+        if key is not None and peer is not None and now - last_sent >= KEEPALIVE_INTERVAL:
+            header = HEADER.pack(VERSION, TYPE_KEEPALIVE, counter)
+            sock.sendto(header + seal(key, send_dir, counter, header, b""), peer)
+            counter += 1
+            last_sent = now
+
+        if key is not None and now - last_recv >= SESSION_TIMEOUT:
+            if mode == "client":
+                new_key = client_handshake(sock, peer, psk)  # re-handshake
+                if new_key is not None:
+                    window = ReplayWindow()                       # new ReplayWindow
+                    counter = 0                                   # reset counter
+                    key = new_key
+                    print("re-handshake successful")
+                else:
+                    print("re-handshake failed")
+                last_sent = last_recv = now                   # reset both timers
+            else:
+                print("session expired")
+                key = None
+                last_hello = last_reply = None      # see bug 1 below
 
         if fd in readable:              # kernel -> us -> network
             packet = os.read(fd, 2048)
@@ -51,7 +79,8 @@ def run(mode, tun_ip, remote=None, port=443):
             if os.environ.get("DUP"):
                 sock.sendto(datagram, peer)
             #sock.sendto(pack(TYPE_DATA, counter, packet), peer)
-
+            
+            last_sent = now
             counter += 1
             print(f"tun -> udp  {len(packet)} bytes")
 
@@ -74,11 +103,12 @@ def run(mode, tun_ip, remote=None, port=443):
                     continue
                 sock.sendto(reply, addr)
                 key, peer, counter = new_key, addr, 0
+                last_sent = last_recv = time.monotonic()
                 window = ReplayWindow()
                 last_hello, last_reply = data, reply
                 print("new session")
 
-            elif msg_type == TYPE_DATA and key is not None:
+            elif msg_type in (TYPE_DATA, TYPE_KEEPALIVE) and key is not None:
                 if not window.check(counter_in):
                     print("dropped: replay")
                     continue
@@ -88,9 +118,13 @@ def run(mode, tun_ip, remote=None, port=443):
                 except ValueError as e:
                     print(f"dropped: {e}")
                     continue
-                window.update(counter_in)          # only after authentication succeeded
-                os.write(fd, payload)
-                print(f"udp -> tun  {len(payload)} bytes")
+                window.update(counter_in)
+
+                last_recv = now
+
+                if msg_type == TYPE_DATA:
+                    os.write(fd, payload)
+                    print(f"udp -> tun  {len(payload)} bytes")
 
             else:
                 print("dropped: unexpected message")
