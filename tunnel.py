@@ -16,6 +16,7 @@ def run(mode, tun_ip, remote=None, port=443):
     key = None                # the session key; None until a handshake completes
     last_sent = last_recv = time.monotonic()
     last_hello = last_reply = None
+    last_ts = -1
 
     send_dir = CLIENT_TO_SERVER if mode == "client" else SERVER_TO_CLIENT
     recv_dir = SERVER_TO_CLIENT if mode == "client" else CLIENT_TO_SERVER
@@ -97,7 +98,8 @@ def run(mode, tun_ip, remote=None, port=443):
                     sock.sendto(last_reply, addr)
                     continue
                 try:
-                    reply, new_key, _ = handle_hello(data, psk)
+                    reply, new_key, _, ts = handle_hello(data, psk, last_ts)
+                    last_ts = ts
                 except ValueError as e:
                     print(f"dropped: {e}")
                     continue
